@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rail-track-geometry"
+version = "0.1.0"
+description = "Railway track geometry reconstruction from RTK GNSS and IMU measurements"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "pyproj",
+    "scipy",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
