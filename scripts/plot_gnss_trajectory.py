@@ -49,7 +49,7 @@ def main():
 
     print(f"Unique GNSS fixes: {len(fixes)}")
 
-    # Convert WGS84 coordinates to Hungarian EOV
+    # Convert GNSS coordinates to Hungarian EOV
     transformer = Transformer.from_crs(
         "EPSG:4937",
         "EPSG:10660",

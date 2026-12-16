@@ -100,6 +100,8 @@ def build_initial_alignment(
     trajectory: Trajectory,
     fitted_elements: list,
     segment_id: int = 0,
+    start_distance: float | None = None,
+    end_distance: float | None = None,
     heading_window: float = 40.0,
     gap_tolerance: float = 1.0,
 ) -> TrackAlignment:
@@ -148,7 +150,7 @@ def build_initial_alignment(
     )
 
     # Use the beginning of the observed trajectory.
-    start_distance = float(distances[0])
+    start_distance = start_distance
 
     start_e, start_n, start_heading = _estimate_start_state(
         points=points,
