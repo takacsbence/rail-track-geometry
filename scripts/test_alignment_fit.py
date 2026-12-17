@@ -6,11 +6,6 @@ import matplotlib.pyplot as plt
 from src.io.gnss_logger_reader import GnssLoggerReader
 from src.processing.trajectory_builder import TrajectoryBuilder
 
-from src.models.alignment import (
-    AlignmentElement,
-    TrackAlignment,
-)
-
 from src.geometry.curvature import (
     estimate_curvature_polynomial,
 )
@@ -139,16 +134,6 @@ def main():
             "Insufficient GNSS points for alignment fitting."
         )
 
-    # Estimate initial tangent heading
-    direction = points[5] - points[0]
-
-    start_heading = float(
-        np.arctan2(
-            direction[1],
-            direction[0],
-        )
-    )
-
     # Initial G1-continuous alignment
     initial_alignment = build_initial_alignment(
         trajectory=trajectory,
@@ -178,10 +163,6 @@ def main():
             f"k={element.curvature:+.7f} 1/m "
             f"R={element.radius:9.2f} m"
         )
-
-    #segment = trajectory.get_segment(SEGMENT_ID)
-
-    #points = segment.coordinates
 
     initial_projection = initial_alignment.project_points(
         points
@@ -241,8 +222,48 @@ def main():
             f"R={element.radius:9.2f} m"
         )
 
+    # Check geometric continuity
+    print()
+    print("Alignment continuity")
+    print("--------------------")
+
+    for i in range(1, result.alignment.element_count):
+        s = result.alignment.chainages[i]
+
+        p = result.alignment.position(s)
+        state = result.alignment.states[i]
+
+        position_error = np.linalg.norm(p - state[:2])
+
+        heading_error = abs(
+            result.alignment.heading(s) - state[2]
+        )
+
+        print(
+            f"Junction {i}: "
+            f"position={position_error:.3e} m, "
+            f"heading={heading_error:.3e} rad"
+        )
+
     # Project GNSS points onto fitted alignment
     projection = result.alignment.project_points(points)
+
+    # Check projection chainage monotonicity
+    chainage_differences = np.diff(projection.chainages)
+
+    print()
+    print("Projection chainage diagnostics")
+    print("------------------------------")
+
+    print(
+        f"Non-monotonic projections: "
+        f"{np.sum(chainage_differences < -0.01)}"
+    )
+
+    print(
+        f"Minimum chainage difference: "
+        f"{np.min(chainage_differences):.3f} m"
+    )
 
     print()
     print("Residual statistics")
@@ -262,7 +283,15 @@ def main():
         f"Maximum distance: "
         f"{np.max(projection.distances) * 100:.2f} cm"
     )
+    print(
+        f"Signed residual RMS: "
+        f"{np.sqrt(np.mean(projection.residuals ** 2)) * 100:.2f} cm"
+    )
 
+    print(
+        f"Orthogonal distance RMS: "
+        f"{np.sqrt(np.mean(projection.distances ** 2)) * 100:.2f} cm"
+    )
     print()
     print("Endpoint projection diagnostics")
     print("-------------------------------")
