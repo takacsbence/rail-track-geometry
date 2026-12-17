@@ -157,10 +157,31 @@ def main():
         start_distance=START_S,
         end_distance=END_S,
     )
+    print()
+    print("Initial alignment")
+    print("-----------------")
 
-    segment = trajectory.get_segment(SEGMENT_ID)
+    print(f"Start chainage: {START_S:.2f} m")
+    print(f"End chainage: {END_S:.2f} m")
+    print(f"Alignment length: {initial_alignment.length:.2f} m")
+    print(f"Element count: {initial_alignment.element_count}")
 
-    points = segment.coordinates
+    print()
+    print("Initial elements")
+    print("----------------")
+
+    for i, element in enumerate(initial_alignment.elements):
+        print(
+            f"{i:3d} "
+            f"{element.element_type:5s} "
+            f"L={element.length:9.3f} m "
+            f"k={element.curvature:+.7f} 1/m "
+            f"R={element.radius:9.2f} m"
+        )
+
+    #segment = trajectory.get_segment(SEGMENT_ID)
+
+    #points = segment.coordinates
 
     initial_projection = initial_alignment.project_points(
         points

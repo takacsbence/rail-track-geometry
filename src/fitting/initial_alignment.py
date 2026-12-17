@@ -117,46 +117,89 @@ def build_initial_alignment(
         Results returned by adaptive_fit().
     segment_id : int
         Trajectory segment identifier.
+    start_distance : float, optional
+        Start chainage of the selected section [m].
+        Defaults to the beginning of the trajectory segment.
+    end_distance : float, optional
+        End chainage of the selected section [m].
+        Defaults to the end of the trajectory segment.
     heading_window : float
         Length used for initial heading estimation [m].
     gap_tolerance : float
-        Maximum chainage discontinuity ignored [m].
+        Tolerance for detecting chainage gaps [m].
 
     Returns
     -------
     TrackAlignment
-        Initial continuous horizontal alignment.
+        Initial G1-continuous horizontal alignment.
 
     Notes
     -----
-    Missing chainage intervals are temporarily represented
-    by straight elements.
+    Fitted elements are clipped to the selected chainage range.
+    Missing intervals are temporarily represented by straight
+    elements.
 
     This function does not perform global optimization.
     """
-
-    if not fitted_elements:
-        raise ValueError("No fitted geometric elements provided.")
 
     segment = trajectory.get_segment(segment_id)
 
     points = segment.coordinates
     distances = segment.distance
 
-    # Sort fitted elements by chainage.
+    # Resolve section boundaries.
+    if start_distance is None:
+        start_distance = float(distances[0])
+
+    if end_distance is None:
+        end_distance = float(distances[-1])
+
+    start_distance = float(start_distance)
+    end_distance = float(end_distance)
+
+    if not np.isfinite(start_distance) or not np.isfinite(end_distance):
+        raise ValueError("Section boundaries must be finite.")
+
+    if not (
+        distances[0] <= start_distance
+        < end_distance <= distances[-1]
+    ):
+        raise ValueError(
+            "Invalid section boundaries."
+        )
+
+    if heading_window <= 0.0:
+        raise ValueError(
+            "heading_window must be positive."
+        )
+
+    if gap_tolerance < 0.0:
+        raise ValueError(
+            "gap_tolerance must be non-negative."
+        )
+
+    # Select fitted elements overlapping the requested section.
     fitted = sorted(
-        fitted_elements,
+        [
+            element
+            for element in fitted_elements
+            if (
+                element.end_distance > start_distance
+                and element.start_distance < end_distance
+            )
+        ],
         key=lambda element: element.start_distance,
     )
 
-    # Use the beginning of the observed trajectory.
-    start_distance = start_distance
-
+    # Estimate the initial position and heading.
     start_e, start_n, start_heading = _estimate_start_state(
         points=points,
         distances=distances,
         start_distance=start_distance,
-        heading_window=heading_window,
+        heading_window=min(
+            heading_window,
+            end_distance - start_distance,
+        ),
     )
 
     alignment_elements = []
@@ -165,18 +208,32 @@ def build_initial_alignment(
 
     for fitted_element in fitted:
 
-        element_start = float(
+        original_start = float(
             fitted_element.start_distance
         )
 
-        element_end = float(
+        original_end = float(
             fitted_element.end_distance
         )
 
-        if element_end <= element_start:
+        if original_end <= original_start:
             raise ValueError(
                 "Invalid fitted element chainage interval."
             )
+
+        # Clip the element to the requested section.
+        element_start = max(
+            original_start,
+            start_distance,
+        )
+
+        element_end = min(
+            original_end,
+            end_distance,
+        )
+
+        if element_end <= element_start:
+            continue
 
         # Detect overlapping elements.
         if element_start < current_distance - gap_tolerance:
@@ -184,20 +241,28 @@ def build_initial_alignment(
                 "Overlapping fitted geometric elements."
             )
 
-        # Fill missing intervals with provisional straight lines.
+        # Handle small numerical overlaps.
+        element_start = max(
+            element_start,
+            current_distance,
+        )
+
+        # Fill gaps with provisional straight elements.
         gap = element_start - current_distance
 
-        if gap > gap_tolerance:
-
+        if gap > 0.0:
             alignment_elements.append(
                 AlignmentElement(
-                    length=gap,
+                    length=float(gap),
                     curvature=0.0,
                 )
             )
 
-        # Preserve the fitted element's chainage length.
+        # Add the clipped fitted element.
         length = element_end - element_start
+
+        if length <= 0.0:
+            continue
 
         curvature = _get_signed_curvature(
             fitted_element
@@ -205,21 +270,20 @@ def build_initial_alignment(
 
         alignment_elements.append(
             AlignmentElement(
-                length=length,
-                curvature=curvature,
+                length=float(length),
+                curvature=float(curvature),
             )
         )
 
         current_distance = element_end
 
-    # Extend the alignment to the last observed chainage.
-    remaining = float(distances[-1]) - current_distance
+    # Extend the alignment to the requested end chainage.
+    remaining = end_distance - current_distance
 
-    if remaining > gap_tolerance:
-
+    if remaining > 0.0:
         alignment_elements.append(
             AlignmentElement(
-                length=remaining,
+                length=float(remaining),
                 curvature=0.0,
             )
         )
@@ -229,9 +293,25 @@ def build_initial_alignment(
             "Failed to construct alignment elements."
         )
 
-    return TrackAlignment(
+    alignment = TrackAlignment(
         start_e=start_e,
         start_n=start_n,
         start_heading=start_heading,
         elements=alignment_elements,
     )
+
+    # Verify total alignment length.
+    expected_length = end_distance - start_distance
+
+    if not np.isclose(
+        alignment.length,
+        expected_length,
+        atol=1e-6,
+        rtol=0.0,
+    ):
+        raise RuntimeError(
+            "Constructed alignment length does not match "
+            "the requested section length."
+        )
+
+    return alignment
