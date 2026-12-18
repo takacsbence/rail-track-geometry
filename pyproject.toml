@@ -14,6 +14,7 @@ dependencies = [
     "matplotlib",
     "pyproj",
     "scipy",
+    "ezdxf",
 ]
 
 [tool.setuptools.packages.find]

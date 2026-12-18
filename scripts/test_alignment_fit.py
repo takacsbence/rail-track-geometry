@@ -25,6 +25,8 @@ from src.fitting.alignment_fit import (
     fit_alignment,
 )
 
+from src.io.dxf_writer import write_alignment_dxf
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 DATA_FILE = (
@@ -416,6 +418,22 @@ def main():
 
     print()
     print(f"Figure saved to: {output_file}")
+
+    # Export GNSS observations and fitted alignment to DXF
+    dxf_file = (
+            OUTPUT_DIR
+            / f"alignment_fit_segment_{SEGMENT_ID}.dxf"
+    )
+
+    write_alignment_dxf(
+        file_path=dxf_file,
+        points=points,
+        alignment=result.alignment,
+        sampling_step=0.5,
+    )
+
+    print()
+    print(f"DXF saved to: {dxf_file}")
 
     plt.show()
 
