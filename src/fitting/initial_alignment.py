@@ -6,7 +6,7 @@ from src.models.alignment import (
     TrackAlignment,
 )
 from src.geometry.line import fit_line
-
+from src.processing.curvature_segmentation import CurvatureSegment
 
 def _get_signed_curvature(element) -> float:
     """
@@ -95,6 +95,53 @@ def _estimate_start_state(
         float(line.heading),
     )
 
+def merge_consecutive_lines(
+    elements: list[AlignmentElement],
+) -> list[AlignmentElement]:
+    """
+    Merge consecutive straight alignment elements.
+
+    Consecutive elements with zero curvature are replaced
+    by a single straight element whose length is the sum
+    of their lengths.
+
+    Circular arcs are preserved unchanged.
+
+    Parameters
+    ----------
+    elements : list[AlignmentElement]
+        Ordered alignment elements.
+
+    Returns
+    -------
+    list[AlignmentElement]
+        Simplified alignment elements.
+    """
+
+    if not elements:
+        return []
+
+    merged = []
+
+    for element in elements:
+
+        if (
+            merged
+            and element.curvature == 0.0
+            and merged[-1].curvature == 0.0
+        ):
+
+            previous = merged[-1]
+
+            merged[-1] = AlignmentElement(
+                length=previous.length + element.length,
+                curvature=0.0,
+            )
+
+        else:
+            merged.append(element)
+
+    return merged
 
 def build_initial_alignment(
     trajectory: Trajectory,
@@ -104,6 +151,7 @@ def build_initial_alignment(
     end_distance: float | None = None,
     heading_window: float = 40.0,
     gap_tolerance: float = 1.0,
+    curvature_segments: list[CurvatureSegment] | None = None,
 ) -> TrackAlignment:
     """
     Build an initial G1-continuous track alignment from
@@ -204,94 +252,217 @@ def build_initial_alignment(
 
     alignment_elements = []
 
-    current_distance = start_distance
+    if curvature_segments is None:
 
-    for fitted_element in fitted:
+        # Original GNSS-only behavior
+        current_distance = start_distance
 
-        original_start = float(
-            fitted_element.start_distance
-        )
+        for fitted_element in fitted:
 
-        original_end = float(
-            fitted_element.end_distance
-        )
-
-        if original_end <= original_start:
-            raise ValueError(
-                "Invalid fitted element chainage interval."
+            element_start = max(
+                float(fitted_element.start_distance),
+                start_distance,
             )
 
-        # Clip the element to the requested section.
-        element_start = max(
-            original_start,
-            start_distance,
-        )
-
-        element_end = min(
-            original_end,
-            end_distance,
-        )
-
-        if element_end <= element_start:
-            continue
-
-        # Detect overlapping elements.
-        if element_start < current_distance - gap_tolerance:
-            raise ValueError(
-                "Overlapping fitted geometric elements."
+            element_end = min(
+                float(fitted_element.end_distance),
+                end_distance,
             )
 
-        # Handle small numerical overlaps.
-        element_start = max(
-            element_start,
-            current_distance,
-        )
+            if element_end <= element_start:
+                continue
 
-        # Fill gaps with provisional straight elements.
-        gap = element_start - current_distance
+            if element_start < current_distance - gap_tolerance:
+                raise ValueError(
+                    "Overlapping fitted geometric elements."
+                )
 
-        if gap > 0.0:
+            element_start = max(
+                element_start,
+                current_distance,
+            )
+
+            gap = element_start - current_distance
+
+            if gap > 0.0:
+                alignment_elements.append(
+                    AlignmentElement(
+                        length=float(gap),
+                        curvature=0.0,
+                    )
+                )
+
+            length = element_end - element_start
+
+            if length <= 0.0:
+                continue
+
             alignment_elements.append(
                 AlignmentElement(
-                    length=float(gap),
+                    length=float(length),
+                    curvature=float(
+                        _get_signed_curvature(fitted_element)
+                    ),
+                )
+            )
+
+            current_distance = element_end
+
+        remaining = end_distance - current_distance
+
+        if remaining > 0.0:
+            alignment_elements.append(
+                AlignmentElement(
+                    length=float(remaining),
                     curvature=0.0,
                 )
             )
 
-        # Add the clipped fitted element.
-        length = element_end - element_start
+    else:
 
-        if length <= 0.0:
-            continue
-
-        curvature = _get_signed_curvature(
-            fitted_element
+        # IMU-supported initialization
+        imu_segments = sorted(
+            curvature_segments,
+            key=lambda segment: segment.start_distance,
         )
 
-        alignment_elements.append(
-            AlignmentElement(
-                length=float(length),
-                curvature=float(curvature),
+        current_distance = start_distance
+
+        for imu_segment in imu_segments:
+
+            element_start = max(
+                float(imu_segment.start_distance),
+                start_distance,
             )
-        )
 
-        current_distance = element_end
-
-    # Extend the alignment to the requested end chainage.
-    remaining = end_distance - current_distance
-
-    if remaining > 0.0:
-        alignment_elements.append(
-            AlignmentElement(
-                length=float(remaining),
-                curvature=0.0,
+            element_end = min(
+                float(imu_segment.end_distance),
+                end_distance,
             )
-        )
 
-    if not alignment_elements:
-        raise ValueError(
-            "Failed to construct alignment elements."
-        )
+            if element_end <= element_start:
+                continue
+
+            if element_start < current_distance - gap_tolerance:
+                raise ValueError(
+                    "Overlapping IMU curvature segments."
+                )
+
+            element_start = max(
+                element_start,
+                current_distance,
+            )
+
+            if (
+                element_start < 1300.0
+                and element_end > 1000.0
+            ):
+
+                print()
+                print(
+                    f"IMU segment: "
+                    f"{element_start:.1f} - "
+                    f"{element_end:.1f} m "
+                    f"({imu_segment.segment_type})"
+                )
+
+                for fitted_element in fitted:
+
+                    overlap_start = max(
+                        element_start,
+                        fitted_element.start_distance,
+                    )
+
+                    overlap_end = min(
+                        element_end,
+                        fitted_element.end_distance,
+                    )
+
+                    overlap = max(
+                        0.0,
+                        overlap_end - overlap_start,
+                    )
+
+                    if overlap > 0.0:
+
+                        print(
+                            f"  GNSS: "
+                            f"{fitted_element.start_distance:.1f} - "
+                            f"{fitted_element.end_distance:.1f} m "
+                            f"overlap={overlap:.1f} m "
+                            f"k={_get_signed_curvature(fitted_element):+.6f}"
+                        )
+
+
+            # Fill any uncovered interval with a provisional line
+            gap = element_start - current_distance
+
+            if gap > 0.0:
+                alignment_elements.append(
+                    AlignmentElement(
+                        length=float(gap),
+                        curvature=0.0,
+                    )
+                )
+
+            # Default: IMU-derived curvature
+            curvature = (
+                0.0
+                if imu_segment.segment_type == "line"
+                else float(imu_segment.mean_curvature)
+            )
+
+            # Use GNSS-fitted curvature when available
+            best_overlap = 0.0
+
+            for fitted_element in fitted:
+
+                overlap_start = max(
+                    element_start,
+                    float(fitted_element.start_distance),
+                )
+
+                overlap_end = min(
+                    element_end,
+                    float(fitted_element.end_distance),
+                )
+
+                overlap = max(
+                    0.0,
+                    overlap_end - overlap_start,
+                )
+
+                if overlap > best_overlap:
+
+                    best_overlap = overlap
+
+                    curvature = float(
+                        _get_signed_curvature(fitted_element)
+                    )
+
+            alignment_elements.append(
+                AlignmentElement(
+                    length=float(element_end - element_start),
+                    curvature=curvature,
+                )
+            )
+
+            current_distance = element_end
+
+        remaining = end_distance - current_distance
+
+        if remaining > 0.0:
+            alignment_elements.append(
+                AlignmentElement(
+                    length=float(remaining),
+                    curvature=0.0,
+                )
+            )
+
+    # Merge consecutive straight elements
+    alignment_elements = merge_consecutive_lines(
+        alignment_elements
+    )
 
     alignment = TrackAlignment(
         start_e=start_e,

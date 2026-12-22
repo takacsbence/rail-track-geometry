@@ -119,6 +119,41 @@ def _residual_function(
 
     return projection.residuals
 
+def _residual_function_with_start_constraint(
+    parameters,
+    points,
+    element_types,
+    initial_start,
+    start_position_sigma,
+):
+    """
+    GNSS residuals with start-position regularization.
+    """
+
+    alignment = _build_alignment(
+        parameters,
+        element_types,
+    )
+
+    projection = alignment.project_points(
+        points
+    )
+
+    # GNSS residuals
+    residuals = projection.residuals
+
+    # Start-position regularization
+    start_residuals = (
+        parameters[:2] - initial_start
+    ) / start_position_sigma
+
+    return np.concatenate(
+        [
+            residuals,
+            start_residuals,
+        ]
+    )
+
 
 def fit_alignment(
     points: NDArray[np.float64],
@@ -127,6 +162,9 @@ def fit_alignment(
     max_curvature: float = 0.05,
     f_scale: float = 0.05,
     max_nfev: int = 2000,
+    start_position_sigma: float = 0.10,
+    min_length_factor: float = 0.5,
+    max_length_factor: float = 1.5,
 ) -> AlignmentFitResult:
     """
     Fit a G1-continuous track alignment to GNSS observations.
@@ -157,6 +195,21 @@ def fit_alignment(
     if points.ndim != 2 or points.shape[1] != 2:
         raise ValueError("Points must have shape (N, 2).")
 
+    if not (0.0 < min_length_factor <= 1.0):
+        raise ValueError(
+            "min_length_factor must be in (0, 1]."
+        )
+
+    if max_length_factor < 1.0:
+        raise ValueError(
+            "max_length_factor must be >= 1."
+        )
+
+    if min_element_length <= 0.0:
+        raise ValueError(
+            "min_element_length must be positive."
+        )
+
     parameters, element_types = _parameterize(
         initial_alignment
     )
@@ -179,17 +232,34 @@ def fit_alignment(
         0.01,  # start_heading
     ]
 
-    for element_type in element_types:
+    for element, element_type in zip(
+            initial_alignment.elements,
+            element_types,
+    ):
 
-        # Element length
-        lower_bounds.append(min_element_length)
-        upper_bounds.append(np.inf)
+        initial_length = float(element.length)
+
+        # Element-specific length bounds
+        lower_length = max(
+            min_element_length,
+            initial_length * min_length_factor,
+        )
+
+        upper_length = max(
+            initial_length * max_length_factor,
+            lower_length + 1e-6,
+        )
+
+        lower_bounds.append(lower_length)
+        upper_bounds.append(upper_length)
+
         parameter_scales.append(10.0)
 
         # Arc curvature
         if element_type == "arc":
             lower_bounds.append(-max_curvature)
             upper_bounds.append(max_curvature)
+
             parameter_scales.append(0.001)
 
     initial_projection = (
@@ -202,8 +272,10 @@ def fit_alignment(
         )
     )
 
+    initial_start = parameters[:2].copy()
+
     result = least_squares(
-        fun=_residual_function,
+        fun=_residual_function_with_start_constraint,
         x0=parameters,
         bounds=(
             lower_bounds,
@@ -212,6 +284,8 @@ def fit_alignment(
         args=(
             points,
             element_types,
+            initial_start,
+            start_position_sigma,
         ),
         x_scale=parameter_scales,
         diff_step=1e-5,
@@ -221,7 +295,7 @@ def fit_alignment(
         ftol=1e-10,
         xtol=1e-10,
         gtol=1e-10,
-        verbose=2,
+        verbose=0,
     )
 
     fitted_alignment = _build_alignment(

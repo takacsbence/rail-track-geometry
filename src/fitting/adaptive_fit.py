@@ -43,6 +43,29 @@ class FittedElement:
         """Approximate element length along the trajectory."""
         return self.end_distance - self.start_distance
 
+def estimate_turn_sign(
+    points: NDArray[np.float64],
+) -> float:
+    """
+    Estimate signed turning direction from ordered points.
+
+    Positive: left turn.
+    Negative: right turn.
+    """
+
+    p0 = points[0]
+    p1 = points[len(points) // 2]
+    p2 = points[-1]
+
+    v1 = p1 - p0
+    v2 = p2 - p1
+
+    cross = (
+        v1[0] * v2[1]
+        - v1[1] * v2[0]
+    )
+
+    return 1.0 if cross >= 0.0 else -1.0
 
 def fit_line(
     points: NDArray[np.float64],
@@ -198,6 +221,88 @@ def fit_element(
         f"Unsupported segment type: {segment_type}"
     )
 
+def fit_best_element(
+    points: NDArray[np.float64],
+    min_improvement: float = 0.30,
+    max_radius: float = 2000.0,
+    debug: bool = False,
+) -> FittedElement:
+    """
+    Select the best line or circular arc model.
+
+    A circular arc is accepted only if it improves the
+    line RMS sufficiently and has a reasonable radius.
+    """
+
+    line = fit_line(points)
+
+    candidates = []
+
+    for sign in (1.0, -1.0):
+        try:
+            turn_sign = estimate_turn_sign(points)
+
+            arc = fit_circle(
+                points,
+                curvature_sign=turn_sign,
+            )
+
+            if (
+                np.isfinite(arc.rms)
+                and np.isfinite(arc.radius)
+                and abs(arc.radius) <= max_radius
+            ):
+                candidates.append(arc)
+
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+
+    if not candidates:
+        if debug:
+            print(
+                f"Model selection: LINE "
+                f"RMS={line.rms:.4f} m "
+                f"(no valid arcs)"
+            )
+
+        return line
+
+    best_arc = min(
+        candidates,
+        key=lambda element: element.rms,
+    )
+
+    if not np.isfinite(line.rms):
+        selected = best_arc
+        improvement = np.nan
+
+    elif line.rms <= 0:
+        selected = line
+        improvement = 0.0
+
+    else:
+        improvement = (
+            line.rms - best_arc.rms
+        ) / line.rms
+
+        selected = (
+            best_arc
+            if improvement >= min_improvement
+            else line
+        )
+
+    if debug:
+        print(
+            f"Model selection: "
+            f"LINE RMS={line.rms:.4f} m | "
+            f"ARC RMS={best_arc.rms:.4f} m | "
+            f"ARC k={best_arc.curvature:+.7f} 1/m | "
+            f"ARC R={best_arc.radius:.2f} m | "
+            f"Improvement={improvement:.1%} | "
+            f"Selected={selected.element_type}"
+        )
+
+    return selected
 
 def adaptive_fit(
     trajectory: Trajectory,
@@ -262,9 +367,17 @@ def adaptive_fit(
             return
 
         try:
-            fitted = fit_element(
+            print(
+                f"\nFitting section: "
+                f"{start_distance:.1f} - "
+                f"{end_distance:.1f} m "
+                f"(initial type: {segment_type})"
+            )
+
+            fitted = fit_best_element(
                 selected,
-                segment_type,
+                min_improvement=0.30,
+                max_radius=2000.0,
             )
 
         except (ValueError, np.linalg.LinAlgError):

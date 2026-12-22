@@ -34,6 +34,9 @@ def main():
         max_accuracy=0.20,
         max_time_gap=5.0,
         max_distance_gap=30.0,
+        stationary_speed_threshold=0.2,
+        stationary_radius=0.10,
+        remove_stationary_points=True,
     )
 
     trajectory = builder.build(data["Fix"])

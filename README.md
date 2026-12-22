@@ -1,27 +1,39 @@
 # Rail Track Geometry
 
-Reconstructing railway horizontal alignment geometry from RTK GNSS trajectories, with a future extension to smartphone inertial measurements.
+Reconstructing railway horizontal alignment geometry from RTK GNSS trajectories, with experimental integration of smartphone inertial measurements.
 
-The project processes an Android **GNSS Logger** recording made on a narrow-gauge railway vehicle. A separate u-blox RTK GNSS receiver supplied positions to Android through mock locations, while the phone recorded accelerometer, gyroscope and orientation measurements. The current workflow uses the GNSS positions to estimate a sequence of straight lines and circular arcs with **G1 continuity** (continuous position and tangent direction).
+The project processes Android **GNSS Logger** recordings collected on a narrow-gauge railway vehicle. A separate u-blox RTK GNSS receiver supplied positions to Android through mock locations; the phone simultaneously recorded gyroscope, accelerometer and orientation data.
 
-> **Status:** Research prototype. A selected 515 m test section has been fitted successfully; automatic, reliable reconstruction of the entire route is not yet implemented.
+**Status:** Research prototype. GNSS-based fitting of straight lines and circular arcs with **G1 continuity** is implemented and has been demonstrated on a selected 515 m test section. IMU ingestion, synchronization, chainage assignment and curvature-profile processing have been added experimentally. Reliable automatic reconstruction of the complete route, especially across GNSS gaps and transition curves, remains open.
 
-## Current workflow
+## Processing workflow
 
-1. **Read the Android GNSS Logger file.** Parse record types such as `Fix`, `Raw`, `UncalAccel`, `UncalGyro`, `OrientationDeg` and `GameRotationVector`.
-2. **Build a GNSS trajectory.** Select mock-location fixes, filter by reported horizontal accuracy, remove duplicates and split the observations at large time or spatial gaps.
-3. **Transform coordinates.** Convert ETRS89 geographic 3D coordinates (`EPSG:4937`) to Hungarian EOV with EOMA 1980 height (`EPSG:10660`) using PROJ/pyproj and the appropriate grid files.
-4. **Estimate local curvature.** Apply moving-window, PCA-based quadratic polynomial fitting to the projected GNSS trajectory.
-5. **Generate initial segments.** Approximate the curvature profile by piecewise constant curvature using dynamic programming with a segment-count penalty.
-6. **Fit independent geometric elements.** Refine the initial line/arc candidates with adaptive fitting against the original GNSS coordinates.
-7. **Construct a continuous alignment.** Build a `TrackAlignment` from the fitted candidates, clipping to a selected chainage range and provisionally filling uncovered intervals.
-8. **Optimize against GNSS observations.** Adjust the alignment start state, element lengths and arc curvatures with robust nonlinear least squares, using nearest-point projections onto the finite alignment.
+### GNSS trajectory and geometry
 
-The fitted `TrackAlignment` represents elements by length and signed curvature: `0` for a line, positive for a left-hand arc and negative for a right-hand arc. Sequential propagation enforces G1 continuity. Curvature continuity (G2) is **not** currently enforced; transition curves are not yet modeled.
+1. **Read GNSS Logger records:** parse `Fix`, `Raw`, `UncalAccel`, `UncalGyro`, `OrientationDeg`, `GameRotationVector` and other available record types.
+2. **Build a trajectory:** select mock-location fixes, filter reported horizontal accuracy, remove duplicates and stationary observations where appropriate, and split at significant time or spatial gaps.
+3. **Transform coordinates:** convert ETRS89 geographic 3D coordinates (EPSG:4937) to Hungarian EOV with EOMA 1980 height (EPSG:10660), using pyproj/PROJ and the required correction grids.
+4. **Estimate GNSS curvature:** use moving-window PCA-based quadratic fitting to estimate local curvature along the projected trajectory.
+5. **Segment curvature:** approximate the profile with piecewise-constant curvature using dynamic programming and a segment-count penalty.
+6. **Fit candidate elements:** adaptively fit straight lines and circular arcs against GNSS observations.
+7. **Build and optimize an alignment:** assemble a `TrackAlignment` and refine its initial state, element lengths and arc curvatures with robust nonlinear least squares and nearest-point residuals.
+8. **Export results:** measured points and fitted G1-continuous alignment can be exported to DXF for inspection in CAD/GIS software.
 
-## Example result
+The alignment uses element length and signed curvature: zero for a straight line, positive for a left-hand arc and negative for a right-hand arc. Sequential propagation enforces **G1** (position and tangent) continuity, but not **G2** (curvature) continuity. Transition curves are not yet represented.
 
-For a selected section of the recorded route (trajectory segment 0, approximate input chainage **6697.5–7212.5 m**, 55 GNSS points):
+### Experimental IMU workflow
+
+1. Read high-rate inertial records from the same GNSS Logger recording, including uncalibrated gyroscope and accelerometer observations and available attitude/orientation records.
+2. Synchronize IMU observations with the GNSS time series; inspect time coverage, sampling intervals and gaps.
+3. Estimate GNSS-derived speed and assign IMU observations a trajectory chainage using synchronized GNSS positions/times.
+4. Estimate IMU-derived curvature from the appropriate yaw-rate component and vehicle speed, conceptually **κ = ω_z / v**, with coordinate-frame and sensor-orientation handling required in practice.
+5. Resample the IMU curvature estimates along chainage and compare them with the GNSS-derived curvature profile.
+
+**Important:** The IMU pipeline is an experimental analysis aid, not yet a validated GNSS/IMU fusion method or a production input to the global alignment optimizer. Gyroscope bias, phone-to-vehicle orientation, pitch/roll, low speeds, timing offsets and gaps can materially affect curvature. Do not divide by speed close to zero; mask or exclude stationary intervals. A phone-fixed orientation during measurement helps, but does not alone establish the vehicle yaw axis or remove sensor bias.
+
+## Example GNSS alignment result
+
+For one selected section of trajectory segment 0, approximate input chainage **6697.5–7212.5 m**, with **55 GNSS points**:
 
 | Metric | Result |
 | --- | ---: |
@@ -32,59 +44,34 @@ For a selected section of the recorded route (trajectory segment 0, approximate 
 | Maximum distance | 9.08 cm |
 | Non-monotonic projected chainages | 0 |
 
-Fitted geometry:
-
-| Element | Length | Curvature | Radius |
+| Fitted element | Length | Curvature | Radius |
 | --- | ---: | ---: | ---: |
 | Straight | 328.932 m | 0 | Infinite |
 | Right-hand circular arc | 159.385 m | -0.0049916 1/m | 200.34 m |
 | Straight | 40.000 m | 0 | Infinite |
 
-These are **results for one test section**, not a validated accuracy claim for the full railway. The last element's length is weakly constrained by nearest-point fitting without an explicit end-condition.
+These are **results from one development test**, not a validated accuracy claim for the complete railway. The final element length is weakly constrained without an explicit endpoint condition. The values above describe the GNSS-only fit and must not be presented as IMU-enhanced results.
 
-## Repository layout
+## Repository and entry points
 
-The current project uses `src` imports (for example, `from src.models.alignment import TrackAlignment`). Important modules and scripts include:
+The repository uses `src` imports (for example, `from src.models.alignment import TrackAlignment`). Core areas include:
 
-```text
-rail-track-geometry/
-├── README.md
-├── pyproject.toml
-├── data/
-│   ├── raw/                 # local GNSS Logger recordings (not committed)
-│   └── results/             # generated figures (not committed)
-├── src/
-│   ├── io/
-│   │   └── gnss_logger_reader.py
-│   ├── models/
-│   │   ├── trajectory.py
-│   │   └── alignment.py
-│   ├── geometry/
-│   │   ├── line.py
-│   │   ├── circular_arc.py
-│   │   └── curvature.py
-│   ├── processing/
-│   │   ├── trajectory_builder.py
-│   │   └── curvature_segmentation.py
-│   └── fitting/
-│       ├── adaptive_fit.py
-│       ├── initial_alignment.py
-│       └── alignment_fit.py
-└── scripts/
-    ├── test_gnss_logger.py
-    ├── analyze_gnss_fixes.py
-    ├── plot_gnss_trajectory.py
-    ├── test_curvature.py
-    ├── test_curvature_windows.py
-    ├── test_curvature_segmentation.py
-    └── test_alignment_fit.py
-```
+- `src/io/`: GNSS Logger parsing.
+- `src/models/`: trajectory, curvature and alignment data models.
+- `src/geometry/`: line, circular-arc and curvature calculations.
+- `src/processing/`: trajectory construction and curvature segmentation.
+- `src/fitting/`: adaptive candidate fitting and continuous-alignment optimization.
+- `scripts/`: exploratory tests, diagnostics and plots.
+
+Known GNSS scripts include `test_gnss_logger.py`, `analyze_gnss_fixes.py`, `plot_gnss_trajectory.py`, `test_curvature.py`, `test_curvature_windows.py`, `test_curvature_segmentation.py` and `test_alignment_fit.py`.
+
+IMU development has used `test_imu_synchronization.py` and `test_imu_curvature.py`, with functions such as `estimate_curvature_imu()`, `assign_imu_chainage()` and `resample_imu_curvature()`. Check their actual module locations and command-line configuration in your working tree before committing; this README does not assume a final public API for these experimental functions.
 
 ## Setup
 
-Requirements: **Python 3.11+** and a working PROJ installation with the transformation grids needed for the selected coordinate operation.
+Requirements: **Python 3.11+** and a working PROJ installation with the transformation grids for the selected coordinate operation.
 
-From the repository root in a Windows PowerShell terminal:
+From the repository root in Windows PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -92,7 +79,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-The project uses NumPy, pandas, matplotlib, SciPy and pyproj. Ensure these are declared as dependencies in `pyproject.toml`; if SciPy or pyproj is missing, install them in the **project virtual environment**, not the global Python installation:
+The project uses NumPy, pandas, matplotlib, SciPy and pyproj. Check that `pyproject.toml` declares the required dependencies. If necessary, install missing packages inside the project environment:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install scipy pyproj
@@ -100,54 +87,52 @@ The project uses NumPy, pandas, matplotlib, SciPy and pyproj. Ensure these are d
 
 ### Coordinate transformation grids
 
-The accurate `EPSG:4937` → `EPSG:10660` operation requires the PROJ grid files `hu_bme_hd72corr.tif` and `hu_bme_geoid2014.tif`. If they are missing, install them into the active pyproj environment:
+The intended EPSG:4937 to EPSG:10660 operation requires `hu_bme_hd72corr.tif` and `hu_bme_geoid2014.tif`. Where necessary:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pyproj sync --file hu_bme_hd72corr.tif
 .\.venv\Scripts\python.exe -m pyproj sync --file hu_bme_geoid2014.tif
 ```
 
-Check the selected operation and its availability with `pyproj.transformer.TransformerGroup`. Do not silently fall back to a ballpark transformation when evaluating centimetre-level GNSS data. The source height must be ellipsoidal for the intended 3D transformation; verify how the mock-location application populates Android's altitude field.
+Check operation availability with `pyproj.transformer.TransformerGroup`; do not silently accept a ballpark transformation for centimetre-level comparisons. The source altitude must be ellipsoidal for the intended 3D operation, so verify the altitude semantics of the mock-location source.
 
-## Running the example
+## Running analyses
 
-1. Place your GNSS Logger text file in `data/raw/`.
-2. Update `DATA_FILE` in the desired script to match its filename.
-3. Run, for example:
+1. Place the GNSS Logger recording under `data/raw/`.
+2. Set `DATA_FILE` and other parameters in the relevant analysis script.
+3. Run the desired script from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\test_alignment_fit.py
+.\.venv\Scripts\python.exe scripts\test_imu_synchronization.py
+.\.venv\Scripts\python.exe scripts\test_imu_curvature.py
 ```
 
-The alignment-fitting test currently selects `SEGMENT_ID = 0`, `START_S = 6697.5` and `END_S = 7212.5` m. It generates the curvature profile, initial segmentation and adaptive geometric candidates, then builds and optimizes the continuous alignment for that selected interval. Generated plots are written to `data/results/`.
+The previously documented GNSS alignment test used `SEGMENT_ID = 0`, `START_S = 6697.5` and `END_S = 7212.5` m. Script parameters may have changed during later development. Plots and diagnostic outputs should be written under `data/results/` and kept outside version control.
 
-Other useful entry points:
-
-```powershell
-.\.venv\Scripts\python.exe scripts\analyze_gnss_fixes.py
-.\.venv\Scripts\python.exe scripts\plot_gnss_trajectory.py
-.\.venv\Scripts\python.exe scripts\test_curvature_windows.py
-.\.venv\Scripts\python.exe scripts\test_curvature_segmentation.py
-```
+For IMU diagnostics, examine synchronized observation counts, GNSS-derived speed, gyroscope sampling, stationary masks, chainage coverage and GNSS/IMU curvature agreement. Plot both profiles against the **same chainage axis** before using the IMU signal to guide geometry segmentation.
 
 ## Data quality and limitations
 
-- The Android `SolutionType` field was empty in the examined log. `MockLocation=1` and a small `AccuracyMeters` value indicate the likely external GNSS source, **not independently verified RTK FIX status**.
-- The working trajectory filter uses a reported accuracy threshold of **0.20 m**. These reported values should not automatically be interpreted as statistical standard deviations.
-- The measurement contains GNSS gaps. Missing curvature estimates and missing GNSS observations are different issues; provisional elements inserted into gaps are **not observed track geometry**.
-- A small local-curvature estimate does not guarantee that a long section is straight. The independent/adaptive GNSS fit and global residuals must be checked.
-- Nearest-point fitting can leave the final element length poorly determined; endpoint constraints and stable chainage assignment remain areas for improvement.
-- The antenna-to-track-centerline offset, vehicle attitude, and any cant/roll effects must be accounted for before interpreting the result as the physical track axis at centimetre accuracy.
-- The full route is not yet globally fitted, and self-nearby track sections may require monotonic chainage constraints.
+- The Android `SolutionType` field was empty in the examined recording. `MockLocation=1` and small `AccuracyMeters` suggest an external receiver, but do **not** independently verify RTK FIX status.
+- The GNSS trajectory filter has used a reported accuracy threshold of **0.20 m**; reported accuracy is not necessarily a statistical standard deviation.
+- Stationary GNSS points at the start/end of recordings can distort trajectory length and chainage and should be removed or handled separately.
+- GNSS gaps, missing curvature estimates and missing observations are distinct issues. Geometry provisionally filled across gaps is **not observed track geometry**.
+- Small local curvature does not prove that a long section is straight. Check adaptive element fitting and global residuals.
+- GNSS sampling may be too sparse to resolve short transition curves. IMU data may help, but its calibration and chainage registration need independent validation.
+- Gyroscope-derived curvature is unstable at low speed and sensitive to bias and reference-frame conventions; uncalibrated acceleration is not a direct substitute for yaw rate.
+- Nearest-point fitting can poorly constrain endpoint lengths. Monotonic chainage assignment and endpoint conditions remain important.
+- Antenna offset from the physical track centerline, vehicle attitude and cant/roll effects must be accounted for before claiming centimetre-level track-axis accuracy.
+- Full-route reconstruction and a globally validated GNSS/IMU solution have **not** been demonstrated.
 
-## Planned development
+## Next development steps
 
-- Endpoint constraints and stronger treatment of element boundaries.
-- Automatic fitting of longer sections using overlapping windows, followed by consistent joining.
-- Model selection and merging of unnecessary geometric elements.
-- Transition-curve (e.g., clothoid) support and curvature continuity where appropriate.
-- GNSS/IMU time synchronization and estimation of curvature from gyro yaw rate (`κ = yaw_rate / speed`) and corrected lateral acceleration (`κ = lateral_acceleration / speed²`).
-- Independent validation against surveyed control or reference track geometry.
+- Validate IMU time alignment, gyro-axis/sign convention, bias correction and curvature estimates on selected well-observed line/arc sections.
+- Use IMU curvature as supporting evidence for segmentation, especially where GNSS sampling is sparse, while retaining independent GNSS residual checks.
+- Improve endpoint constraints, monotonic chainage handling and long-route fitting with overlapping windows.
+- Merge redundant elements and improve model selection.
+- Add transition curves (such as clothoids) and, where appropriate, G2 continuity.
+- Validate against independently surveyed track geometry.
 
 ## Data and reproducibility
 
@@ -162,4 +147,4 @@ __pycache__/
 *.py[cod]
 ```
 
-Record the input filename, filter thresholds, PROJ operation, software versions and optimization settings when comparing experiments. The example statistics above are from a development run and are provided as a reproducibility target, not as a packaged dataset.
+For reproducibility, record the input filename, time conventions, filtering thresholds, GNSS/IMU synchronization settings, gyro calibration and axis conventions, PROJ operation, software versions and optimization settings. The example GNSS statistics above are from a development run, not a packaged reference dataset.

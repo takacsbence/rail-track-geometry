@@ -50,6 +50,25 @@ def main():
                 )
             )
 
+    for name in (
+            "UncalGyro",
+            "UncalAccel",
+            "GameRotationVector",
+            "OrientationDeg",
+            "Fix",
+    ):
+        df = data[name]
+
+        print()
+        print(name)
+        print("-" * len(name))
+
+        print("Columns:")
+        print(list(df.columns))
+
+        print()
+        print("First 3 records:")
+        print(df.head(3).to_string(index=False))
 
 if __name__ == "__main__":
     main()
