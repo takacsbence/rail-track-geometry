@@ -11,9 +11,8 @@ from src.geometry.curvature import (
 @dataclass
 class CurvatureSegment:
     """
-    Piecewise constant curvature segment.
-
-    Distances are measured along the input trajectory.
+    Curvature segment representing a straight,
+    circular arc or clothoid.
     """
 
     start_distance: float
@@ -26,14 +25,21 @@ class CurvatureSegment:
 
     point_count: int
 
+    start_curvature: float | None = None
+    end_curvature: float | None = None
+
     @property
     def length(self) -> float:
-        """Segment length in meters."""
         return self.end_distance - self.start_distance
 
     @property
     def radius(self) -> float:
-        """Estimated unsigned radius in meters."""
+        """
+        Estimated unsigned radius.
+
+        For clothoids, returns radius corresponding
+        to mean curvature.
+        """
 
         if self.segment_type == "line":
             return np.inf
@@ -43,6 +49,54 @@ class CurvatureSegment:
 
         return 1.0 / abs(self.mean_curvature)
 
+def _linear_segment_cost(
+    start: int,
+    end: int,
+    prefix_sums: tuple[NDArray[np.float64], ...],
+) -> tuple[float, float, float]:
+    """
+    Weighted linear curvature fit for interval [start, end).
+
+    Returns
+    -------
+    cost : float
+        Weighted squared residual sum.
+    a : float
+        Curvature intercept.
+    b : float
+        Curvature slope [1/m^2].
+    """
+
+    sw, swx, swx2, swk, swxk, swk2 = prefix_sums
+
+    def interval_sum(prefix):
+        return prefix[end] - prefix[start]
+
+    W = interval_sum(sw)
+    X = interval_sum(swx)
+    XX = interval_sum(swx2)
+    K = interval_sum(swk)
+    XK = interval_sum(swxk)
+    KK = interval_sum(swk2)
+
+    if W <= 1.0:
+        return np.inf, 0.0, 0.0
+
+    denominator = W * XX - X**2
+
+    if denominator <= 1e-15:
+        return np.inf, 0.0, 0.0
+
+    b = (W * XK - X * K) / denominator
+    a = (K - b * X) / W
+
+    cost = (
+        KK
+        - a * K
+        - b * XK
+    )
+
+    return max(float(cost), 0.0), float(a), float(b)
 
 def _segment_cost(
     start: int,
@@ -69,6 +123,41 @@ def _segment_cost(
 
     return max(float(cost), 0.0)
 
+def _build_linear_prefix_sums(
+    curvature: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    step: float,
+) -> tuple[NDArray[np.float64], ...]:
+    """
+    Prefix sums for weighted linear curvature fitting.
+    """
+
+    n = len(curvature)
+
+    x = np.arange(n, dtype=np.float64) * step
+
+    valid = (
+        np.isfinite(curvature)
+        & np.isfinite(weights)
+        & (weights > 0.0)
+    )
+
+    w = np.where(valid, weights, 0.0)
+    k = np.where(valid, curvature, 0.0)
+
+    def prefix(values):
+        return np.concatenate(
+            ([0.0], np.cumsum(values))
+        )
+
+    return (
+        prefix(w),
+        prefix(w * x),
+        prefix(w * x**2),
+        prefix(w * k),
+        prefix(w * x * k),
+        prefix(w * k**2),
+    )
 
 def _build_prefix_sums(
     curvature: NDArray[np.float64],
@@ -171,18 +260,22 @@ def _optimize_block(
     step: float,
     min_segment_length: float,
     penalty: float,
-) -> list[tuple[int, int]]:
+    clothoid_penalty: float = 0.00001,
+) -> list[tuple[int, int, str]]:
     """
-    Find optimal piecewise constant segmentation using
-    dynamic programming.
+    Dynamic programming segmentation with constant
+    and linearly varying curvature models.
 
-    Returns intervals with exclusive end indices.
+    Returns
+    -------
+    list of (start, end, model_type)
+        model_type is "constant" or "clothoid".
     """
 
     n = len(curvature)
 
     min_samples = max(
-        1,
+        2,
         int(np.ceil(min_segment_length / step)),
     )
 
@@ -191,8 +284,25 @@ def _optimize_block(
         weights,
     )
 
+    linear_prefix = _build_linear_prefix_sums(
+        curvature,
+        weights,
+        step,
+    )
+
     dp = np.full(n + 1, np.inf)
-    previous = np.full(n + 1, -1, dtype=int)
+
+    previous = np.full(
+        n + 1,
+        -1,
+        dtype=int,
+    )
+
+    previous_type = np.full(
+        n + 1,
+        "",
+        dtype=object,
+    )
 
     dp[0] = -penalty
 
@@ -200,6 +310,7 @@ def _optimize_block(
 
         best_cost = np.inf
         best_start = -1
+        best_type = ""
 
         for start in range(
             0,
@@ -209,7 +320,7 @@ def _optimize_block(
             if not np.isfinite(dp[start]):
                 continue
 
-            cost = _segment_cost(
+            constant_cost = _segment_cost(
                 start,
                 end,
                 sum_w,
@@ -217,21 +328,41 @@ def _optimize_block(
                 sum_wk2,
             )
 
-            if not np.isfinite(cost):
-                continue
+            linear_cost, _, _ = _linear_segment_cost(
+                start,
+                end,
+                linear_prefix,
+            )
+
+            if linear_cost + clothoid_penalty < constant_cost:
+
+                segment_cost = (
+                    linear_cost
+                    + clothoid_penalty
+                )
+
+                model_type = "clothoid"
+
+            else:
+
+                segment_cost = constant_cost
+                model_type = "constant"
 
             total_cost = (
                 dp[start]
-                + cost
+                + segment_cost
                 + penalty
             )
 
             if total_cost < best_cost:
+
                 best_cost = total_cost
                 best_start = start
+                best_type = model_type
 
         dp[end] = best_cost
         previous[end] = best_start
+        previous_type[end] = best_type
 
     if previous[n] < 0:
         return []
@@ -249,7 +380,14 @@ def _optimize_block(
                 "Invalid segmentation backtracking."
             )
 
-        intervals.append((start, end))
+        intervals.append(
+            (
+                start,
+                end,
+                previous_type[end],
+            )
+        )
+
         end = start
 
     intervals.reverse()
@@ -263,6 +401,7 @@ def segment_curvature(
     min_segment_length: float = 40.0,
     penalty: float = 0.00005,
     max_gap_length: float = 30.0,
+    clothoid_penalty: float = 0.00001,
 ) -> list[CurvatureSegment]:
     """
     Segment a curvature profile into piecewise constant regions.
@@ -348,7 +487,13 @@ def segment_curvature(
             penalty=penalty,
         )
 
-        for local_start, local_end in intervals:
+        linear_prefix = _build_linear_prefix_sums(
+            block_curvature,
+            block_weights,
+            step,
+        )
+
+        for local_start, local_end, model_type in intervals:
 
             start = block_start + local_start
             end = block_start + local_end
@@ -367,19 +512,6 @@ def segment_curvature(
                 np.std(values[mask])
             )
 
-            if abs(mean_curvature) <= straight_threshold:
-
-                segment_type = "line"
-                mean_curvature = 0.0
-
-            elif mean_curvature > 0:
-
-                segment_type = "left_arc"
-
-            else:
-
-                segment_type = "right_arc"
-
             start_distance = float(
                 s[start] - step / 2.0
             )
@@ -387,6 +519,49 @@ def segment_curvature(
             end_distance = float(
                 s[end - 1] + step / 2.0
             )
+
+            start_curvature = None
+            end_curvature = None
+
+            if model_type == "clothoid":
+
+                _, a, b = _linear_segment_cost(
+                    local_start,
+                    local_end,
+                    linear_prefix,
+                )
+
+                # Local coordinates within the block
+                x_start = (
+                                  local_start - 0.5
+                          ) * step
+
+                x_end = (
+                                local_end - 0.5
+                        ) * step
+
+                start_curvature = (
+                        a + b * x_start
+                )
+
+                end_curvature = (
+                        a + b * x_end
+                )
+
+                segment_type = "clothoid"
+
+            elif abs(mean_curvature) <= straight_threshold:
+
+                segment_type = "line"
+                mean_curvature = 0.0
+
+            elif mean_curvature > 0.0:
+
+                segment_type = "left_arc"
+
+            else:
+
+                segment_type = "right_arc"
 
             segments.append(
                 CurvatureSegment(
@@ -396,6 +571,8 @@ def segment_curvature(
                     mean_curvature=mean_curvature,
                     std_curvature=std_curvature,
                     point_count=int(np.sum(mask)),
+                    start_curvature=start_curvature,
+                    end_curvature=end_curvature,
                 )
             )
 

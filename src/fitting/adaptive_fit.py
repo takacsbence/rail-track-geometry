@@ -3,6 +3,10 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import least_squares
+from scipy.spatial import cKDTree
+
+from src.geometry.clothoid import Clothoid
+
 
 from src.models.trajectory import Trajectory
 from src.processing.curvature_segmentation import (
@@ -37,6 +41,13 @@ class FittedElement:
     # Circle parameters
     center: NDArray[np.float64] | None = None
     radius: float = np.inf
+
+    # Clothoid parameters
+    start_curvature: float | None = None
+    end_curvature: float | None = None
+
+    start_point: NDArray[np.float64] | None = None
+    start_heading: float | None = None
 
     @property
     def length(self) -> float:
@@ -199,6 +210,211 @@ def fit_circle(
         radius=float(radius),
     )
 
+def fit_clothoid(
+    points: NDArray[np.float64],
+    chainages: NDArray[np.float64],
+    start_distance: float,
+    end_distance: float,
+    initial_start_curvature: float,
+    initial_end_curvature: float,
+    max_curvature: float = 0.05,
+    f_scale: float = 0.05,
+) -> FittedElement:
+    """
+    Fit a finite clothoid to GNSS observations.
+
+    The clothoid length is fixed from the IMU segmentation.
+    Start position, heading and endpoint curvatures are optimized.
+
+    Parameters
+    ----------
+    points : ndarray, shape (N, 2)
+        GNSS coordinates [m].
+    chainages : ndarray, shape (N,)
+        Original GNSS trajectory chainages [m].
+    start_distance, end_distance : float
+        Clothoid interval boundaries [m].
+    initial_start_curvature, initial_end_curvature : float
+        Initial signed curvatures from IMU [1/m].
+    max_curvature : float
+        Maximum absolute endpoint curvature [1/m].
+    f_scale : float
+        Robust loss scale [m].
+
+    Returns
+    -------
+    FittedElement
+        Independently fitted clothoid.
+    """
+
+    points = np.asarray(points, dtype=np.float64)
+    chainages = np.asarray(chainages, dtype=np.float64)
+
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("Points must have shape (N, 2).")
+
+    if chainages.shape != (len(points),):
+        raise ValueError("Chainages must match points.")
+
+    if len(points) < 6:
+        raise ValueError("At least six points are required.")
+
+    if not np.all(np.isfinite(points)):
+        raise ValueError("Point coordinates must be finite.")
+
+    if not np.all(np.isfinite(chainages)):
+        raise ValueError("Chainages must be finite.")
+
+    length = end_distance - start_distance
+
+    if length <= 0:
+        raise ValueError("Invalid clothoid length.")
+
+    local_s = np.clip(
+        chainages - start_distance,
+        0.0,
+        length,
+    )
+
+    # --------------------------------------------------
+    # 1. Initial heading from GNSS trajectory
+    # --------------------------------------------------
+
+    direction = points[-1] - points[0]
+
+    norm = np.linalg.norm(direction)
+
+    if norm < 1e-6:
+        raise ValueError("Degenerate GNSS geometry.")
+
+    initial_heading = np.arctan2(
+        direction[1],
+        direction[0],
+    )
+
+    # Estimate start position by extrapolation
+    initial_start = (
+        points[0]
+        - local_s[0] * np.array([
+            np.cos(initial_heading),
+            np.sin(initial_heading),
+        ])
+    )
+
+    # --------------------------------------------------
+    # 2. Initial parameters
+    # --------------------------------------------------
+
+    initial = np.array([
+        initial_start[0],
+        initial_start[1],
+        initial_heading,
+        initial_start_curvature,
+        initial_end_curvature,
+    ])
+
+    lower = np.array([
+        -np.inf,
+        -np.inf,
+        -np.inf,
+        -max_curvature,
+        -max_curvature,
+    ])
+
+    upper = np.array([
+        np.inf,
+        np.inf,
+        np.inf,
+        max_curvature,
+        max_curvature,
+    ])
+
+    # --------------------------------------------------
+    # 3. Least-squares residual function
+    # --------------------------------------------------
+
+    def residual_function(parameters):
+
+        e0, n0, heading, k0, k1 = parameters
+
+        clothoid = Clothoid(
+            start=np.array([e0, n0]),
+            heading=heading,
+            length=length,
+            start_curvature=k0,
+            end_curvature=k1,
+        )
+
+        predicted = np.array([
+            clothoid.position(float(s))
+            for s in local_s
+        ])
+
+        residuals = predicted - points
+
+        return residuals.ravel()
+
+    # --------------------------------------------------
+    # 4. Optimize
+    # --------------------------------------------------
+
+    result = least_squares(
+        residual_function,
+        initial,
+        bounds=(lower, upper),
+        loss="soft_l1",
+        f_scale=f_scale,
+        max_nfev=1000,
+    )
+
+    e0, n0, heading, k0, k1 = result.x
+
+    fitted_clothoid = Clothoid(
+        start=np.array([e0, n0]),
+        heading=heading,
+        length=length,
+        start_curvature=k0,
+        end_curvature=k1,
+    )
+
+    # --------------------------------------------------
+    # 5. Evaluate fitted geometry
+    # --------------------------------------------------
+
+    predicted = np.array([
+        fitted_clothoid.position(float(s))
+        for s in local_s
+    ])
+
+    residual_vectors = predicted - points
+
+    distances = np.linalg.norm(
+        residual_vectors,
+        axis=1,
+    )
+
+    rms = float(
+        np.sqrt(np.mean(distances**2))
+    )
+
+    max_residual = float(
+        np.max(distances)
+    )
+
+    return FittedElement(
+        start_distance=start_distance,
+        end_distance=end_distance,
+        element_type="clothoid",
+        rms=rms,
+        max_residual=max_residual,
+        point_count=len(points),
+        curvature=float(0.5 * (k0 + k1)),
+        start_curvature=float(k0),
+        end_curvature=float(k1),
+        start_point=np.array([e0, n0]),
+        start_heading=float(heading),
+    )
+
 
 def fit_element(
     points: NDArray[np.float64],
@@ -248,14 +464,14 @@ def fit_best_element(
             )
 
             if (
-                np.isfinite(arc.rms)
-                and np.isfinite(arc.radius)
-                and abs(arc.radius) <= max_radius
+                    np.isfinite(arc.rms)
+                    and np.isfinite(arc.radius)
+                    and abs(arc.radius) <= max_radius
             ):
                 candidates.append(arc)
 
         except (ValueError, np.linalg.LinAlgError):
-            continue
+            pass
 
     if not candidates:
         if debug:

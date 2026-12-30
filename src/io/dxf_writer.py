@@ -72,6 +72,21 @@ def write_alignment_dxf(
         dxfattribs={"color": 5},
     )
 
+    doc.layers.new(
+        "TRACK_LINES",
+        dxfattribs={"color": 7},
+    )
+
+    doc.layers.new(
+        "TRACK_ARCS",
+        dxfattribs={"color": 4},
+    )
+
+    doc.layers.new(
+        "TRACK_CLOTHOIDS",
+        dxfattribs={"color": 6},
+    )
+
     # Export measured GNSS points
     for e, n in points:
         msp.add_point(
@@ -82,12 +97,19 @@ def write_alignment_dxf(
         )
 
     # Sample each alignment element separately.
-    # This guarantees vertices at geometric boundaries.
+    # Preserve vertices at geometric boundaries.
+
     alignment_points = []
 
     boundaries = alignment.chainages
 
-    for i in range(alignment.element_count):
+    layer_map = {
+        "line": "TRACK_LINES",
+        "arc": "TRACK_ARCS",
+        "clothoid": "TRACK_CLOTHOIDS",
+    }
+
+    for i, element in enumerate(alignment.elements):
 
         start_s = boundaries[i]
         end_s = boundaries[i + 1]
@@ -105,14 +127,26 @@ def write_alignment_dxf(
             sample_count + 1,
         )
 
-        # Avoid duplicate vertices at element boundaries
-        if i > 0:
-            chainages = chainages[1:]
+        element_points = [
+            alignment.position(float(s))
+            for s in chainages
+        ]
 
-        for s in chainages:
-            alignment_points.append(
-                alignment.position(float(s))
-            )
+        # Export individual geometric element
+        layer = layer_map[element.element_type]
+
+        msp.add_lwpolyline(
+            element_points,
+            dxfattribs={
+                "layer": layer,
+            },
+        )
+
+        # Build complete continuous alignment
+        if i > 0:
+            element_points = element_points[1:]
+
+        alignment_points.extend(element_points)
 
     # Export fitted alignment
     msp.add_lwpolyline(

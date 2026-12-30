@@ -15,6 +15,8 @@ from src.fitting.adaptive_fit import adaptive_fit
 from src.fitting.initial_alignment import build_initial_alignment
 from src.fitting.alignment_fit import fit_alignment
 from src.fitting.alignment_simplification import simplify_alignment
+from src.fitting.adaptive_fit import fit_clothoid
+
 from src.io.dxf_writer import write_alignment_dxf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,7 @@ OUTPUT_DIR = PROJECT_ROOT / "data" / "results"
 SEGMENT_ID = 0
 START_S = 0.0
 END_S = 2000.0  # None: entire trajectory segment
+MAX_GNSS_ACCURACY = 0.20
 
 RUN_SIMPLIFICATION = True
 SIMPLIFICATION_MAX_PASSES = 5  # Accepted merges, not optimization attempts
@@ -204,7 +207,9 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     data = GnssLoggerReader(DATA_FILE).read()
     trajectory = TrajectoryBuilder(
-        max_accuracy=0.20, max_time_gap=5.0, max_distance_gap=30.0,
+        max_accuracy=MAX_GNSS_ACCURACY,
+        max_time_gap=5.0,
+        max_distance_gap=30.0,
     ).build(data["Fix"])
     segment = trajectory.get_segment(SEGMENT_ID)
     start_s = START_S
@@ -212,23 +217,188 @@ def main():
     if not (segment.distance[0] <= start_s < end_s <= segment.distance[-1]):
         raise ValueError("Selected interval is outside the trajectory segment")
 
-    synchronized = synchronize_gyro_gnss(gyro=data["UncalGyro"], fixes=data["Fix"])
+    synchronized = synchronize_gyro_gnss(
+        gyro=data["UncalGyro"],
+        fixes=data["Fix"],
+        max_accuracy=MAX_GNSS_ACCURACY,
+        mock_only=True,
+    )
     imu = estimate_curvature_imu(synchronized=synchronized, min_speed=1.0,
                                  smoothing_seconds=0.5, gyro_axis="Z", gyro_sign=1.0)
     imu = assign_imu_chainage(imu=imu, fixes=data["Fix"], trajectory=trajectory,
                               segment_id=SEGMENT_ID, max_accuracy=0.20, max_time_gap=5.0)
     imu_profile = resample_imu_curvature(imu=imu, start_s=start_s, end_s=end_s,
-                                         step=1.0, smoothing_length=5.0,
+                                         step=1.0, smoothing_length=1.0,
                                          min_samples=3, max_gap=10.0)
     curvature_profile = imu_to_curvature_profile(imu_profile)
-    segments = segment_curvature(curvature_profile, straight_threshold=0.0005,
-                                 min_segment_length=20.0, penalty=0.00001,
-                                 max_gap_length=30.0)
+    segments = segment_curvature(
+        profile=curvature_profile,
+        straight_threshold=0.0005,
+        min_segment_length=20.0,
+        penalty=0.00001,
+        clothoid_penalty=0.000001,
+        max_gap_length=30.0,
+    )
     print(f"\nIMU curvature segmentation: {len(segments)} segments")
+    print("-" * 85)
+
     for i, seg in enumerate(segments):
-        if seg.end_distance > 1000.0 and seg.start_distance < 1200.0:
-            print(f"{i:3d} {seg.start_distance:8.1f} - {seg.end_distance:8.1f} m "
-                  f"{seg.segment_type:10s} k={seg.mean_curvature:+.7f}")
+
+        if seg.segment_type == "clothoid":
+
+            print(
+                f"{i:3d} "
+                f"{seg.start_distance:8.1f} - "
+                f"{seg.end_distance:8.1f} m "
+                f"{seg.segment_type:10s} "
+                f"k0={seg.start_curvature:+.7f} "
+                f"k1={seg.end_curvature:+.7f}"
+            )
+
+        else:
+
+            print(
+                f"{i:3d} "
+                f"{seg.start_distance:8.1f} - "
+                f"{seg.end_distance:8.1f} m "
+                f"{seg.segment_type:10s} "
+                f"k={seg.mean_curvature:+.7f}"
+            )
+
+    fig, ax = plt.subplots(figsize=(14, 6))
+
+    ax.plot(
+        curvature_profile.distance,
+        curvature_profile.curvature,
+        ".",
+        markersize=2,
+        color="gray",
+        alpha=0.5,
+        label="IMU curvature",
+    )
+
+    for seg in segments:
+
+        ss = np.linspace(
+            seg.start_distance,
+            seg.end_distance,
+            100,
+        )
+
+        if seg.segment_type == "clothoid":
+
+            kk = np.linspace(
+                seg.start_curvature,
+                seg.end_curvature,
+                100,
+            )
+
+            color = "red"
+
+        else:
+
+            kk = np.full_like(
+                ss,
+                seg.mean_curvature,
+            )
+
+            color = (
+                "green"
+                if seg.segment_type == "line"
+                else "blue"
+            )
+
+        ax.plot(
+            ss,
+            kk,
+            color=color,
+            linewidth=2,
+        )
+
+    ax.set_xlabel("Chainage [m]")
+    ax.set_ylabel("Curvature [1/m]")
+    ax.set_title("IMU curvature segmentation with clothoids")
+    ax.grid(True)
+
+    finish_figure(
+        fig,
+        OUTPUT_DIR / "imu_clothoid_segmentation.png",
+    )
+
+
+    trajectory_segment = trajectory.get_segment(SEGMENT_ID)
+
+    s = trajectory_segment.distance
+    points = trajectory_segment.coordinates
+
+    mask = (
+            (s >= 370.0)
+            & (s <= 480.0)
+    )
+
+    local_points = points[mask]
+    local_chainages = s[mask]
+
+    print(
+        f"Local GNSS observations: {len(local_points)}"
+    )
+
+    return
+
+    for seg in segments:
+
+        if seg.segment_type != "clothoid":
+            continue
+
+        if not (
+            seg.start_distance < 460.0
+            and seg.end_distance > 390.0
+        ):
+            continue
+
+        mask = (
+            (s >= seg.start_distance)
+            & (s < seg.end_distance)
+        )
+
+        point_count = int(np.sum(mask))
+
+        print(
+            f"Clothoid candidate: "
+            f"{seg.start_distance:.1f} - "
+            f"{seg.end_distance:.1f} m, "
+            f"GNSS points: {point_count}"
+        )
+
+        if point_count < 6:
+            print("  Skipped: insufficient GNSS points")
+            continue
+
+        fitted = fit_clothoid(
+            points=points[mask],
+            chainages=s[mask],
+            start_distance=seg.start_distance,
+            end_distance=seg.end_distance,
+            initial_start_curvature=seg.start_curvature,
+            initial_end_curvature=seg.end_curvature,
+        )
+
+        print(
+            f"\nClothoid fit "
+            f"{seg.start_distance:.1f}-"
+            f"{seg.end_distance:.1f} m"
+        )
+
+        print(
+            f"RMS={fitted.rms:.4f} m "
+            f"max={fitted.max_residual:.4f} m "
+            f"k0={fitted.start_curvature:+.7f} "
+            f"k1={fitted.end_curvature:+.7f}"
+        )
+
+    return
+
+
 
     fitted_elements = adaptive_fit(trajectory=trajectory, segments=segments,
                                    segment_id=SEGMENT_ID, max_rms=0.10,

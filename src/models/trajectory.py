@@ -26,6 +26,11 @@ class Trajectory:
 
     distance: NDArray[np.float64] = field(init=False)
 
+    alignment_chainage: NDArray[np.float64] | None = field(
+        default=None,
+        init=False,
+    )
+
     def __post_init__(self):
 
         self.timestamp = np.asarray(
@@ -118,6 +123,24 @@ class Trajectory:
             ([0.0], np.cumsum(step))
         )
 
+    def assign_alignment_chainage(
+        self,
+        alignment,
+    ) -> None:
+        """
+        Assign projected alignment chainages to GNSS observations.
+
+        The original cumulative GNSS distance is preserved.
+        """
+
+        projection = alignment.project_points(
+            self.coordinates
+        )
+
+        self.alignment_chainage = (
+            projection.chainages.copy()
+        )
+
     @property
     def size(self) -> int:
         """Number of trajectory observations."""
@@ -145,13 +168,10 @@ class Trajectory:
         return np.column_stack((self.e, self.n))
 
     def get_segment(self, segment_id: int):
-        """
-        Return observations belonging to a segment.
-        """
 
         mask = self.segment_id == segment_id
 
-        return Trajectory(
+        result = Trajectory(
             timestamp=self.timestamp[mask],
             e=self.e[mask],
             n=self.n[mask],
@@ -160,3 +180,11 @@ class Trajectory:
             speed=self.speed[mask],
             segment_id=self.segment_id[mask],
         )
+
+        if self.alignment_chainage is not None:
+            result.alignment_chainage = (
+                self.alignment_chainage[mask].copy()
+            )
+        result.distance = self.distance[mask].copy()
+
+        return result

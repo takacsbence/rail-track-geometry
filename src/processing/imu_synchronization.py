@@ -5,6 +5,8 @@ import pandas as pd
 def synchronize_gyro_gnss(
     gyro: pd.DataFrame,
     fixes: pd.DataFrame,
+    max_accuracy: float | None = None,
+    mock_only: bool = True,
 ) -> pd.DataFrame:
     """
     Synchronize gyroscope observations with GNSS speed.
@@ -20,6 +22,38 @@ def synchronize_gyro_gnss(
 
     gyro = gyro.copy()
     fixes = fixes.copy()
+
+    if mock_only:
+
+        if "MockLocation" not in fixes.columns:
+            raise ValueError(
+                "MockLocation column is required when mock_only=True."
+            )
+
+        fixes["MockLocation"] = pd.to_numeric(
+            fixes["MockLocation"],
+            errors="coerce",
+        )
+
+        fixes = fixes[
+            fixes["MockLocation"] == 1
+            ].copy()
+
+    if max_accuracy is not None:
+
+        if "AccuracyMeters" not in fixes.columns:
+            raise ValueError(
+                "AccuracyMeters column is required."
+            )
+
+        fixes["AccuracyMeters"] = pd.to_numeric(
+            fixes["AccuracyMeters"],
+            errors="coerce",
+        )
+
+        fixes = fixes[
+            fixes["AccuracyMeters"] <= max_accuracy
+            ].copy()
 
     # Convert numeric fields
     gyro_columns = [

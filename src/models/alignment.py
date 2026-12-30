@@ -1,47 +1,75 @@
+import numpy as np
+
 from dataclasses import dataclass, field
 from typing import Literal
-
-import numpy as np
 from numpy.typing import NDArray
+from scipy.special import fresnel
+from scipy.optimize import minimize_scalar
+from scipy.spatial import cKDTree
 
 from src.geometry.line import Line
 from src.geometry.circular_arc import CircularArc
+from src.geometry.clothoid import Clothoid
 
-
-ElementType = Literal["line", "arc"]
+ElementType = Literal["line", "arc", "clothoid"]
 
 
 @dataclass(frozen=True)
 class AlignmentElement:
     """
-    Horizontal alignment element defined by length and curvature.
+    Horizontal alignment element.
 
     Parameters
     ----------
     length : float
-        Element length in meters.
+        Element length [m].
     curvature : float
-        Signed curvature in 1/m.
-        Positive curvature represents a left turn.
+        Initial signed curvature [1/m].
+    end_curvature : float | None
+        Final signed curvature [1/m].
+        If None, curvature is constant.
     """
 
     length: float
     curvature: float
+    end_curvature: float | None = None
 
     def __post_init__(self):
 
-        if not np.isfinite(self.length):
-            raise ValueError("Element length must be finite.")
-
-        if self.length <= 0.0:
-            raise ValueError("Element length must be positive.")
+        if not np.isfinite(self.length) or self.length <= 0.0:
+            raise ValueError("Element length must be positive and finite.")
 
         if not np.isfinite(self.curvature):
-            raise ValueError("Element curvature must be finite.")
+            raise ValueError("Initial curvature must be finite.")
+
+        if (
+            self.end_curvature is not None
+            and not np.isfinite(self.end_curvature)
+        ):
+            raise ValueError("Final curvature must be finite.")
+
+    @property
+    def kappa_start(self) -> float:
+        return self.curvature
+
+    @property
+    def kappa_end(self) -> float:
+        if self.end_curvature is None:
+            return self.curvature
+
+        return self.end_curvature
+
+    @property
+    def curvature_rate(self) -> float:
+        return (
+            self.kappa_end - self.kappa_start
+        ) / self.length
 
     @property
     def element_type(self) -> ElementType:
-        """Return the geometric element type."""
+
+        if self.kappa_start != self.kappa_end:
+            return "clothoid"
 
         if self.curvature == 0.0:
             return "line"
@@ -50,12 +78,37 @@ class AlignmentElement:
 
     @property
     def radius(self) -> float:
-        """Return unsigned radius in meters."""
+        """
+        Initial unsigned radius.
+        """
 
         if self.curvature == 0.0:
             return np.inf
 
         return 1.0 / abs(self.curvature)
+
+    def curvature_at(self, s: float) -> float:
+        """
+        Signed curvature at local chainage s.
+        """
+
+        if not 0.0 <= s <= self.length:
+            raise ValueError("Local chainage outside element.")
+
+        return (
+            self.kappa_start
+            + self.curvature_rate * s
+        )
+
+    def heading_change(self, s: float) -> float:
+        """
+        Heading change from element start.
+        """
+
+        return (
+            self.kappa_start * s
+            + 0.5 * self.curvature_rate * s**2
+        )
 
 @dataclass
 class AlignmentProjection:
@@ -133,7 +186,13 @@ class TrackAlignment:
         """
         Propagate element start states along the alignment.
 
-        The state vector is (easting, northing, heading).
+        Supports straight lines, circular arcs and clothoids.
+
+        The state vector is:
+            (easting, northing, heading)
+
+        Position and tangent continuity are guaranteed
+        by sequential propagation.
         """
 
         lengths = np.array(
@@ -157,16 +216,15 @@ class TrackAlignment:
         )
 
         for i, element in enumerate(self.elements):
-
             e, n, heading = states[i]
 
             end_e, end_n, end_heading = (
-                self._propagate(
+                self._propagate_element(
                     e=e,
                     n=n,
                     heading=heading,
-                    length=element.length,
-                    curvature=element.curvature,
+                    element=element,
+                    local_s=element.length,
                 )
             )
 
@@ -177,6 +235,209 @@ class TrackAlignment:
             )
 
         self._states = states
+
+    def _project_clothoid(
+            self,
+            points: NDArray[np.float64],
+            element_index: int,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """
+        Fast orthogonal projection onto a finite clothoid.
+
+        Uses:
+        - coarse clothoid sampling,
+        - cKDTree nearest-neighbour search,
+        - Newton refinement,
+        - endpoint checks.
+        """
+
+        element = self.elements[element_index]
+
+        if element.element_type != "clothoid":
+            raise ValueError("Element is not a clothoid.")
+
+        e, n, heading = self._states[element_index]
+
+        length = element.length
+
+        # --------------------------------------------------
+        # 1. Sample clothoid
+        # --------------------------------------------------
+
+        sample_step = 2.0
+
+        n_samples = max(
+            20,
+            int(np.ceil(length / sample_step)) + 1,
+        )
+
+        sample_s = np.linspace(
+            0.0,
+            length,
+            n_samples,
+        )
+
+        sample_points = np.array([
+            self._propagate_element(
+                e=e,
+                n=n,
+                heading=heading,
+                element=element,
+                local_s=float(s),
+            )[:2]
+            for s in sample_s
+        ])
+
+        # --------------------------------------------------
+        # 2. KD-tree nearest-neighbour search
+        # --------------------------------------------------
+
+        tree = cKDTree(sample_points)
+
+        _, nearest_indices = tree.query(
+            points,
+            k=1,
+        )
+
+        local_s = sample_s[nearest_indices].copy()
+
+        # --------------------------------------------------
+        # 3. Newton refinement
+        # --------------------------------------------------
+
+        max_iterations = 10
+        tolerance = 1e-8
+
+        for _ in range(max_iterations):
+
+            positions = np.array([
+                self._propagate_element(
+                    e=e,
+                    n=n,
+                    heading=heading,
+                    element=element,
+                    local_s=float(s),
+                )[:2]
+                for s in local_s
+            ])
+
+            headings = (
+                    heading
+                    + element.kappa_start * local_s
+                    + 0.5 * element.curvature_rate * local_s ** 2
+            )
+
+            tangents = np.column_stack([
+                np.cos(headings),
+                np.sin(headings),
+            ])
+
+            normals = np.column_stack([
+                -np.sin(headings),
+                np.cos(headings),
+            ])
+
+            curvatures = (
+                    element.kappa_start
+                    + element.curvature_rate * local_s
+            )
+
+            residuals = positions - points
+
+            # First derivative of half squared distance
+            f1 = np.sum(
+                residuals * tangents,
+                axis=1,
+            )
+
+            # Second derivative of half squared distance
+            f2 = (
+                    1.0
+                    + curvatures
+                    * np.sum(
+                residuals * normals,
+                axis=1,
+            )
+            )
+
+            # Avoid division by very small values
+            safe_f2 = np.where(
+                np.abs(f2) > 1e-10,
+                f2,
+                1.0,
+            )
+
+            delta_s = f1 / safe_f2
+
+            new_s = np.clip(
+                local_s - delta_s,
+                0.0,
+                length,
+            )
+
+            if np.max(np.abs(new_s - local_s)) < tolerance:
+                local_s = new_s
+                break
+
+            local_s = new_s
+
+        # --------------------------------------------------
+        # 4. Final projected coordinates
+        # --------------------------------------------------
+
+        projected = np.array([
+            self._propagate_element(
+                e=e,
+                n=n,
+                heading=heading,
+                element=element,
+                local_s=float(s),
+            )[:2]
+            for s in local_s
+        ])
+
+        # --------------------------------------------------
+        # 5. Check endpoints
+        # --------------------------------------------------
+
+        start_point = np.array([e, n])
+
+        end_point = self._states[
+            element_index + 1, :2
+        ]
+
+        d_projected = np.sum(
+            (points - projected) ** 2,
+            axis=1,
+        )
+
+        d_start = np.sum(
+            (points - start_point) ** 2,
+            axis=1,
+        )
+
+        d_end = np.sum(
+            (points - end_point) ** 2,
+            axis=1,
+        )
+
+        use_start = (
+                (d_start < d_projected)
+                & (d_start <= d_end)
+        )
+
+        use_end = (
+                (d_end < d_projected)
+                & (d_end < d_start)
+        )
+
+        local_s[use_start] = 0.0
+        projected[use_start] = start_point
+
+        local_s[use_end] = length
+        projected[use_end] = end_point
+
+        return local_s, projected
 
     def project_points(
             self,
@@ -228,7 +489,14 @@ class TrackAlignment:
             length = element.length
             kappa = element.curvature
 
-            if kappa == 0.0:
+            if element.element_type == "clothoid":
+
+                local_s, projected = self._project_clothoid(
+                    points=points,
+                    element_index=i,
+                )
+
+            elif kappa == 0.0:
 
                 # Straight element
                 tangent = np.array([
@@ -366,7 +634,8 @@ class TrackAlignment:
 
             local_heading = (
                     heading
-                    + kappa * local_s
+                    + element.kappa_start * local_s
+                    + 0.5 * element.curvature_rate * local_s ** 2
             )
 
             normal = np.column_stack([
@@ -399,7 +668,132 @@ class TrackAlignment:
             distances=np.sqrt(best_dist2),
             element_indices=best_elements,
         )
-    
+
+    @staticmethod
+    def _propagate_element(
+        e: float,
+        n: float,
+        heading: float,
+        element: AlignmentElement,
+        local_s: float,
+    ) -> tuple[float, float, float]:
+        """
+        Propagate a geometric state through an alignment element.
+
+        Supports:
+        - straight lines,
+        - circular arcs,
+        - clothoids with linearly varying curvature.
+
+        Parameters
+        ----------
+        e, n : float
+            Element start coordinates [m].
+        heading : float
+            Element start heading [rad].
+        element : AlignmentElement
+            Alignment element.
+        local_s : float
+            Distance from element start [m].
+
+        Returns
+        -------
+        tuple[float, float, float]
+            Easting, northing and heading at local_s.
+        """
+
+        tolerance = 1e-9 * max(
+            1.0,
+            element.length,
+        )
+
+        if (
+                local_s < -tolerance
+                or local_s > element.length + tolerance
+        ):
+            raise ValueError(
+                "Local chainage outside alignment element."
+            )
+
+        local_s = float(
+            np.clip(
+                local_s,
+                0.0,
+                element.length,
+            )
+        )
+
+        k0 = element.kappa_start
+        a = element.curvature_rate
+
+        # Straight or circular element
+        if a == 0.0:
+            return TrackAlignment._propagate(
+                e=e,
+                n=n,
+                heading=heading,
+                length=local_s,
+                curvature=k0,
+            )
+
+        # Exact start point
+        if local_s == 0.0:
+            return float(e), float(n), float(heading)
+
+        # Heading change along clothoid
+        delta_heading = (
+            k0 * local_s
+            + 0.5 * a * local_s**2
+        )
+
+        end_heading = heading + delta_heading
+
+        # Fresnel integral transformation
+        sign_a = np.sign(a)
+
+        scale = np.sqrt(
+            abs(a) / np.pi
+        )
+
+        u0 = (
+            sign_a * k0 / np.sqrt(np.pi * abs(a))
+        )
+
+        u1 = (
+            scale * local_s + u0
+        )
+
+        S0, C0 = fresnel(u0)
+        S1, C1 = fresnel(u1)
+
+        delta_C = C1 - C0
+        delta_S = S1 - S0
+
+        phase = (
+            heading
+            - k0**2 / (2.0 * a)
+        )
+
+        factor = np.sqrt(
+            np.pi / abs(a)
+        )
+
+        dx = factor * (
+            np.cos(phase) * delta_C
+            - sign_a * np.sin(phase) * delta_S
+        )
+
+        dy = factor * (
+            np.sin(phase) * delta_C
+            + sign_a * np.cos(phase) * delta_S
+        )
+
+        return (
+            float(e + dx),
+            float(n + dy),
+            float(end_heading),
+        )
+
     @staticmethod
     def _propagate(
         e: float,
@@ -506,14 +900,22 @@ class TrackAlignment:
 
         local_s = s - self._chainages[index]
 
+        local_s = np.clip(
+            local_s,
+            0.0,
+            self.elements[index].length,
+        )
+
         return index, float(local_s)
 
     def position(
-        self,
-        s: float,
+            self,
+            s: float,
     ) -> NDArray[np.float64]:
         """
         Return EOV coordinates at global chainage s.
+
+        Supports straight lines, circular arcs and clothoids.
         """
 
         index, local_s = self._locate_element(s)
@@ -522,12 +924,12 @@ class TrackAlignment:
 
         e, n, heading = self._states[index]
 
-        result_e, result_n, _ = self._propagate(
+        result_e, result_n, _ = self._propagate_element(
             e=e,
             n=n,
             heading=heading,
-            length=local_s,
-            curvature=element.curvature,
+            element=element,
+            local_s=local_s,
         )
 
         return np.array(
@@ -536,11 +938,13 @@ class TrackAlignment:
         )
 
     def heading(
-        self,
-        s: float,
+            self,
+            s: float,
     ) -> float:
         """
         Return tangent heading at global chainage s.
+
+        Heading is continuous across element boundaries.
         """
 
         index, local_s = self._locate_element(s)
@@ -551,30 +955,37 @@ class TrackAlignment:
 
         return float(
             start_heading
-            + element.curvature * local_s
+            + element.heading_change(local_s)
         )
 
     def curvature(
-        self,
-        s: float,
+            self,
+            s: float,
     ) -> float:
         """
         Return signed curvature at global chainage s.
+
+        Curvature is constant for lines and circular arcs,
+        and varies linearly along clothoids.
         """
 
-        index, _ = self._locate_element(s)
+        index, local_s = self._locate_element(s)
 
-        return self.elements[index].curvature
+        element = self.elements[index]
+
+        return float(
+            element.curvature_at(local_s)
+        )
 
     def to_geometry(
-        self,
-    ) -> list[Line | CircularArc]:
+            self,
+    ) -> list[Line | CircularArc | Clothoid]:
         """
         Convert alignment elements into geometric objects.
 
         Returns
         -------
-        list[Line | CircularArc]
+        list[Line | CircularArc | Clothoid]
             Geometric elements in alignment order.
         """
 
@@ -584,7 +995,7 @@ class TrackAlignment:
 
             e, n, heading = self._states[i]
 
-            if element.curvature == 0.0:
+            if element.element_type == "line":
 
                 geometry = Line(
                     point=np.array(
@@ -600,7 +1011,7 @@ class TrackAlignment:
                     ),
                 )
 
-            else:
+            elif element.element_type == "arc":
 
                 kappa = element.curvature
 
@@ -615,8 +1026,8 @@ class TrackAlignment:
                 )
 
                 start_angle = (
-                    heading
-                    - np.sign(kappa) * np.pi / 2.0
+                        heading
+                        - np.sign(kappa) * np.pi / 2.0
                 )
 
                 sweep_angle = kappa * element.length
@@ -626,6 +1037,24 @@ class TrackAlignment:
                     radius=radius,
                     start_angle=float(start_angle),
                     sweep_angle=float(sweep_angle),
+                )
+
+            elif element.element_type == "clothoid":
+
+                geometry = Clothoid(
+                    start=np.array(
+                        [e, n],
+                        dtype=np.float64,
+                    ),
+                    heading=float(heading),
+                    length=element.length,
+                    start_curvature=element.kappa_start,
+                    end_curvature=element.kappa_end,
+                )
+
+            else:
+                raise ValueError(
+                    f"Unsupported element type: {element.element_type}"
                 )
 
             geometries.append(geometry)
